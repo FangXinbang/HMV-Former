@@ -1,0 +1,255 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from layers.Embed import DataEmbedding, TemporalEmbedding
+from torch import Tensor
+from typing import Optional
+from collections import namedtuple
+
+# 仅保留已知长度计算（无 task_name 依赖）
+TypePos = namedtuple('TypePos', ['static', 'observed'])
+datatype_dict = {'ETTh1': TypePos([], list(range(7))),
+                 'ETTm1': TypePos([], list(range(7)))}
+
+def get_known_len(embed_type, freq):
+    if embed_type != 'timeF':
+        return 5 if freq == 't' else 4
+    freq_map = {'h': 4, 't': 5, 's': 6, 'm': 1, 'a': 1, 'w': 2, 'd': 3, 'b': 3}
+    return freq_map[freq]
+
+# ---------------- Embed & Utils ----------------
+class TFTTimeFeatureEmbedding(nn.Module):
+    def __init__(self, d_model, embed_type='timeF', freq='h'):
+        super().__init__()
+        d_inp = get_known_len(embed_type, freq)
+        self.embed = nn.ModuleList([nn.Linear(1, d_model, bias=False) for _ in range(d_inp)])
+
+    def forward(self, x):
+        return torch.stack([embed(x[..., i].unsqueeze(-1))
+                           for i, embed in enumerate(self.embed)], dim=-2)
+
+class TFTEmbedding(nn.Module):
+    def __init__(self, configs):
+        super().__init__()
+        self.pred_len = configs.pred_len
+        self.static_pos = datatype_dict[configs.data].static
+        self.observed_pos = datatype_dict[configs.data].observed
+        self.static_len = len(self.static_pos)
+        self.observed_len = len(self.observed_pos)
+
+        self.static_embedding = nn.ModuleList(
+            [DataEmbedding(1, configs.d_model, dropout=configs.dropout)
+             for _ in range(self.static_len)]) if self.static_len else None
+        self.observed_embedding = nn.ModuleList(
+            [DataEmbedding(1, configs.d_model, dropout=configs.dropout)
+             for _ in range(self.observed_len)])
+        self.known_embedding = (
+            TemporalEmbedding(configs.d_model, configs.embed, configs.freq)
+            if configs.embed != 'timeF' else
+            TFTTimeFeatureEmbedding(configs.d_model, configs.embed, configs.freq)
+        )
+
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        static_input = (
+            torch.stack([embed(x_enc[..., self.static_pos[i]].unsqueeze(-1))
+                        for i, embed in enumerate(self.static_embedding)], dim=-2)
+            if self.static_len else None
+        )
+
+        observed_input = torch.stack(
+            [embed(x_enc[..., self.observed_pos[i]].unsqueeze(-1))
+             for i, embed in enumerate(self.observed_embedding)], dim=-2
+        )
+
+        x_mark = torch.cat([x_mark_enc, x_mark_dec[:, -self.pred_len:, :]], dim=-2)
+        known_input = self.known_embedding(x_mark)
+        return static_input, observed_input, known_input
+
+# ---------------- Core Modules ----------------
+class GLU(nn.Module):
+    def __init__(self, input_size, output_size):
+        super().__init__()
+        self.fc1 = nn.Linear(input_size, output_size)
+        self.fc2 = nn.Linear(input_size, output_size)
+        self.glu = nn.GLU()
+    def forward(self, x):
+        a, b = self.fc1(x), self.fc2(x)
+        return self.glu(torch.cat([a, b], dim=-1))
+
+class GateAddNorm(nn.Module):
+    def __init__(self, input_size, output_size):
+        super().__init__()
+        self.glu = GLU(input_size, input_size)
+        self.proj = nn.Linear(input_size, output_size) if input_size != output_size else nn.Identity()
+        self.norm = nn.LayerNorm(output_size)
+    def forward(self, x, skip):
+        return self.norm(self.proj(self.glu(x)) + skip)
+
+class GRN(nn.Module):
+    def __init__(self, input_size, output_size, hidden_size=None, context_size=None, dropout=0.0):
+        super().__init__()
+        hidden_size = input_size if hidden_size is None else hidden_size
+        self.lin_a = nn.Linear(input_size, hidden_size)
+        self.lin_c = nn.Linear(context_size, hidden_size) if context_size else None
+        self.lin_i = nn.Linear(hidden_size, hidden_size)
+        self.dropout = nn.Dropout(dropout)
+        self.proj = nn.Linear(input_size, hidden_size) if hidden_size != input_size else nn.Identity()
+        self.gate = GateAddNorm(hidden_size, output_size)
+
+    def forward(self, a: Tensor, c: Optional[Tensor] = None):
+        x = self.lin_a(a)
+        if c is not None:
+            x = x + self.lin_c(c).unsqueeze(1)
+        x = F.elu(x)
+        x = self.lin_i(x)
+        x = self.dropout(x)
+        return self.gate(x, self.proj(a))
+
+class VariableSelectionNetwork(nn.Module):
+    def __init__(self, d_model, variable_num, dropout=0.0):
+        super().__init__()
+        self.joint_grn = GRN(d_model * variable_num, variable_num,
+                              hidden_size=d_model, context_size=d_model, dropout=dropout)
+        self.var_grns = nn.ModuleList([GRN(d_model, d_model, dropout=dropout)
+                                      for _ in range(variable_num)])
+
+    def forward(self, x: Tensor, context: Optional[Tensor] = None):
+        x_flat = x.flatten(start_dim=-2)                  # [B,T,C*d] or [B,C*d]
+        weights = F.softmax(self.joint_grn(x_flat, context), dim=-1)
+        x_proc = torch.stack([grn(x[..., i, :])
+                             for i, grn in enumerate(self.var_grns)], dim=-1)
+        return torch.matmul(x_proc, weights.unsqueeze(-1)).squeeze(-1)
+
+class StaticCovariateEncoder(nn.Module):
+    def __init__(self, d_model, static_len, dropout=0.0):
+        super().__init__()
+        self.vsn = VariableSelectionNetwork(d_model, static_len, dropout) if static_len else None
+        self.grns = nn.ModuleList([GRN(d_model, d_model, dropout=dropout) for _ in range(4)])
+
+    def forward(self, static_input):
+        if static_input is None:
+            return [None] * 4
+        static = self.vsn(static_input)
+        return [grn(static) for grn in self.grns]
+
+class InterpretableMultiHeadAttention(nn.Module):
+    def __init__(self, configs):
+        super().__init__()
+        self.n_heads = configs.n_heads
+        assert configs.d_model % configs.n_heads == 0
+        self.d_head = configs.d_model // configs.n_heads
+        self.qkv = nn.Linear(configs.d_model, (2 * self.n_heads + 1) * self.d_head, bias=False)
+        self.out_proj = nn.Linear(self.d_head, configs.d_model, bias=False)
+        self.drop = nn.Dropout(configs.dropout)
+        self.scale = self.d_head ** -0.5
+        seq = configs.seq_len + configs.pred_len
+        self.register_buffer("mask", torch.triu(torch.full((seq, seq), float('-inf')), 1))
+
+    def forward(self, x):
+        B, T, _ = x.shape
+        qkv = self.qkv(x)
+        q, k, v = qkv.split([self.n_heads * self.d_head,
+                            self.n_heads * self.d_head,
+                            self.d_head], dim=-1)
+        q = q.view(B, T, self.n_heads, self.d_head).permute(0, 2, 1, 3)
+        k = k.view(B, T, self.n_heads, self.d_head).permute(0, 2, 1, 3)
+        v = v.view(B, T, self.d_head)
+
+        score = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        score = score + self.mask
+        attn = F.softmax(score, dim=-1)                              # [B,n_heads,T,T]
+        out = torch.matmul(attn, v.unsqueeze(1))                     # [B,n_heads,T,d_head]
+        out = torch.mean(out, dim=1)                                 # [B,T,d_head]
+        return self.drop(self.out_proj(out))
+
+class TemporalFusionDecoder(nn.Module):
+    def __init__(self, configs):
+        super().__init__()
+        self.pred_len = configs.pred_len
+        self.hist_lstm = nn.LSTM(configs.d_model, configs.d_model, batch_first=True)
+        self.futr_lstm = nn.LSTM(configs.d_model, configs.d_model, batch_first=True)
+        self.gate_lstm = GateAddNorm(configs.d_model, configs.d_model)
+        self.enrich_grn = GRN(configs.d_model, configs.d_model,
+                               context_size=configs.d_model, dropout=configs.dropout)
+        self.attn = InterpretableMultiHeadAttention(configs)
+        self.gate_attn = GateAddNorm(configs.d_model, configs.d_model)
+        self.ff_grn = GRN(configs.d_model, configs.d_model, dropout=configs.dropout)
+        self.gate_final = GateAddNorm(configs.d_model, configs.d_model)
+        self.out_proj = nn.Linear(configs.d_model, configs.c_out)
+
+    def forward(self, hist_in, futr_in, c_c, c_h, c_e):
+        # LSTM
+        state = (c_c.unsqueeze(0), c_h.unsqueeze(0)) if c_c is not None and c_h is not None else None
+        hist_feat, state = self.hist_lstm(hist_in, state)
+        futr_feat, _ = self.futr_lstm(futr_in, state)
+        temporal = torch.cat([hist_in, futr_in], dim=1)
+        feats = torch.cat([hist_feat, futr_feat], dim=1)
+        feats = self.gate_lstm(feats, temporal)                       # [B,T_total,d]
+
+        # Static enrichment
+        enriched = self.enrich_grn(feats, c_e)                         # [B,T_total,d]
+
+        # Self-attention (causal)
+        attn_out = self.attn(enriched)
+        attn_out = self.gate_attn(attn_out[:, -self.pred_len:],
+                                 enriched[:, -self.pred_len:])
+
+        # Position-wise FFN
+        out = self.ff_grn(attn_out)
+        out = self.gate_final(out, feats[:, -self.pred_len:])
+        return self.out_proj(out)                                     # [B,pred_len,C]
+
+
+# -------------------------------------------------
+# 仅保留长程预测功能
+# -------------------------------------------------
+class Model(nn.Module):
+    def __init__(self, configs):
+        super().__init__()
+        self.seq_len = configs.seq_len
+        self.pred_len = configs.pred_len
+
+        # 变量数
+        self.static_len = len(datatype_dict[configs.data].static)
+        self.observed_len = len(datatype_dict[configs.data].observed)
+        self.known_len = get_known_len(configs.embed, configs.freq)
+
+        # 子模块
+        self.embedding = TFTEmbedding(configs)
+        self.static_enc = StaticCovariateEncoder(configs.d_model, self.static_len)
+        self.hist_vsn = VariableSelectionNetwork(configs.d_model,
+                                                self.observed_len + self.known_len)
+        self.futr_vsn = VariableSelectionNetwork(configs.d_model, self.known_len)
+        self.decoder = TemporalFusionDecoder(configs)
+
+    def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
+        # 常规非平稳标准化
+        means = x_enc.mean(1, keepdim=True).detach()
+        x_enc = x_enc - means
+        stdev = torch.sqrt(
+            torch.var(x_enc, dim=1, keepdim=True, unbiased=False) + 1e-5
+        ).detach()
+        x_enc /= stdev
+
+        # Embedding
+        static, observed, known = self.embedding(x_enc, x_mark_enc, x_dec, x_mark_dec)
+
+        # 静态上下文
+        c_s, c_c, c_h, c_e = self.static_enc(static)
+
+        # 变量选择
+        hist_in = torch.cat([observed, known[:, :self.seq_len]], dim=-2)
+        futr_in = known[:, self.seq_len:]
+        hist_in = self.hist_vsn(hist_in, c_s)
+        futr_in = self.futr_vsn(futr_in, c_s)
+
+        # TFT 解码
+        dec_out = self.decoder(hist_in, futr_in, c_c, c_h, c_e)
+
+        # 反标准化
+        dec_out = dec_out * stdev + means
+        return dec_out
+
+    def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
+        out = self.forecast(x_enc, x_mark_enc, x_dec, x_mark_dec)
+        return out[:, -self.pred_len:, :]          # [B, pred_len, C]
